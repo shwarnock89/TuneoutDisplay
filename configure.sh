@@ -435,14 +435,39 @@ else
     success "Source patches applied (idempotent)."
 
     info "Building DKMS module for kernel $(uname -r)..."
+    _DKMS_BUILD_OK=yes
     if sudo dkms build -m seeed-voicecard -v 0.3 --force 2>&1 | grep -q "Error"; then
-        err "DKMS build failed. Check: /var/lib/dkms/seeed-voicecard/0.3/build/make.log"
+        _DKMS_BUILD_OK=no
     fi
-    sudo dkms install -m seeed-voicecard -v 0.3 --force
 
-    info "Running dkms autoinstall to cover all installed kernels..."
-    sudo dkms autoinstall -m seeed-voicecard -v 0.3 2>/dev/null || true
-    success "seeed-voicecard DKMS module installed."
+    if [ "$_DKMS_BUILD_OK" = "yes" ]; then
+        sudo dkms install -m seeed-voicecard -v 0.3 --force
+        info "Running dkms autoinstall to cover all installed kernels..."
+        sudo dkms autoinstall -m seeed-voicecard -v 0.3 2>/dev/null || true
+        success "seeed-voicecard DKMS module installed."
+    else
+        # IMPORTANT: if the build fails here, do NOT go run
+        # ~/seeed-voicecard/install.sh by hand to try to fix it. That script
+        # doesn't include the patches above, so it will fail the same way --
+        # and worse, every time it runs it silently re-enables
+        # seeed-voicecard.service (via its own git/setup steps), even if a
+        # previous run of THIS script already disabled it. That re-enabled
+        # service then overwrites /etc/asound.conf on the next reboot,
+        # breaking audio in a way that looks unrelated to the original build
+        # failure. This exact chain has genuinely happened and cost real
+        # troubleshooting time -- the fix each time was re-disabling the
+        # service and restoring asound.conf from scratch.
+        err "DKMS build failed. Check: /var/lib/dkms/seeed-voicecard/0.3/build/make.log"
+        err "Do NOT run ~/seeed-voicecard/install.sh directly to retry this --"
+        err "it lacks the kernel-compatibility patches above and will fail the"
+        err "same way, and it will silently RE-ENABLE seeed-voicecard.service"
+        err "(which this script disables) even on a failed run, breaking your"
+        err "asound.conf on the next reboot in a way that looks unrelated."
+        err "Instead: fix whatever the make.log shows (often a new kernel API"
+        err "change needing a patch added to patch_seeed_source() near the top"
+        err "of this script), then just re-run THIS script -- it re-applies"
+        err "the patch and rebuilds correctly, and won't touch install.sh."
+    fi
 fi
 
 _RUNNING_KERNEL="$(uname -r)"
@@ -472,6 +497,35 @@ if systemctl is-enabled --quiet seeed-voicecard.service 2>/dev/null; then
     info "Disabling upstream seeed-voicecard.service (overwrites asound.conf on every boot otherwise)..."
     sudo systemctl disable --now seeed-voicecard.service
     success "seeed-voicecard.service disabled -- our custom asound.conf will now persist across reboots."
+fi
+
+# VERIFY install.sh actually wrote a device tree overlay line for the WM8960
+# board -- it's supposed to, but this has been observed silently NOT
+# happening (or getting wiped by a later re-run), with zero indication
+# anything was wrong until the card mysteriously stopped enumerating after
+# a reboot. Unlike the V2.0 branch above, we don't know the exact expected
+# overlay string with certainty (every time this was checked live during
+# troubleshooting, it was already missing), so rather than guess and risk
+# writing something wrong, we just verify SOMETHING WM8960/seeed-related
+# got added and loudly flag it if not, rather than silently trusting
+# install.sh and finding out the hard way after a reboot.
+if ! grep -qiE "wm8960|seeed" /boot/firmware/config.txt 2>/dev/null; then
+    err_nonfatal() { echo -e "${RED}✘${NC}  $1"; }
+    err_nonfatal "No WM8960/seeed dtoverlay line found in /boot/firmware/config.txt"
+    err_nonfatal "after running install.sh. This means the card will NOT enumerate"
+    err_nonfatal "after reboot even though the DKMS module built successfully --"
+    err_nonfatal "this exact silent gap has caused hours of confusing troubleshooting"
+    err_nonfatal "before (mic/speaker working right up until a reboot, then gone,"
+    err_nonfatal "with 'Cannot get card index for seeed2micvoicec' from every ALSA tool)."
+    err_nonfatal "Check /boot/firmware/config.txt manually and add the WM8960 overlay"
+    err_nonfatal "line yourself if it's genuinely missing -- check a known-working"
+    err_nonfatal "V1 device's config.txt for the exact correct line if you have one,"
+    err_nonfatal "since guessing the wrong overlay syntax here would be worse than"
+    err_nonfatal "just flagging it. Do NOT re-run ~/seeed-voicecard/install.sh to try"
+    err_nonfatal "to fix this -- see the DKMS build-failure warning earlier in this"
+    err_nonfatal "script for why that makes things worse, not better."
+else
+    success "WM8960/seeed dtoverlay line confirmed present in config.txt."
 fi
 
 fi  # end KERNEL_PINNED_OK guard
@@ -680,12 +734,68 @@ section "Linux Voice Assistant"
 
 LVA_DIR="$CURRENT_HOME/lva"
 
+# Pin to the latest TAGGED release rather than tracking main's HEAD. A plain
+# 'git pull' on main always grabs whatever is at the tip of the branch right
+# now -- which can be an untested dev commit ahead of the last real release
+# (this happened in practice: a routine update landed on 2.2.2.dev3+gb6635b0c6,
+# a commit past the last tag, not a stable release). Resolve the latest
+# release tag from GitHub's API once per run and check that out explicitly
+# instead of just pulling main.
+info "Resolving latest linux-voice-assistant release tag..."
+LVA_LATEST_TAG="$(curl -fsSL https://api.github.com/repos/OHF-Voice/linux-voice-assistant/releases/latest 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null || true)"
+if [ -z "$LVA_LATEST_TAG" ]; then
+    warn "Could not resolve the latest LVA release tag from GitHub's API --"
+    warn "falling back to main HEAD (may land on an untested dev build)."
+else
+    info "Latest linux-voice-assistant release: $LVA_LATEST_TAG"
+fi
+
 if [ -d "$LVA_DIR" ]; then
-    warn "LVA already present — pulling latest..."
-    git -C "$LVA_DIR" pull
+    warn "LVA already present — fetching latest..."
+    # Discard any local changes to the one file we patch below before pulling,
+    # so a dirty working tree (from a prior run's patch) can never cause
+    # 'git pull'/'git checkout' to fail or conflict. Safe -- we reapply the
+    # patch fresh immediately after, and this touches no other file.
+    git -C "$LVA_DIR" checkout -- linux_voice_assistant/player/libmpv.py 2>/dev/null || true
+    git -C "$LVA_DIR" fetch --tags --quiet
+    if [ -n "$LVA_LATEST_TAG" ]; then
+        git -C "$LVA_DIR" checkout --quiet "$LVA_LATEST_TAG"
+    else
+        git -C "$LVA_DIR" pull
+    fi
 else
     info "Cloning linux-voice-assistant..."
-    git clone https://github.com/OHF-Voice/linux-voice-assistant "$LVA_DIR"
+    git clone --quiet https://github.com/OHF-Voice/linux-voice-assistant "$LVA_DIR"
+    if [ -n "$LVA_LATEST_TAG" ]; then
+        git -C "$LVA_DIR" checkout --quiet "$LVA_LATEST_TAG"
+    fi
+fi
+
+if [ -n "$LVA_LATEST_TAG" ]; then
+    success "LVA pinned to release $LVA_LATEST_TAG (not main HEAD)."
+else
+    success "LVA on main HEAD (release-tag lookup unavailable this run)."
+fi
+
+# Patch libmpv's cache settings for TTS playback latency.
+# Upstream defaults (cache=yes, demuxer_max_bytes=32MiB, cache_secs=20) are
+# sized for long-form audio/video -- for a short TTS clip fetched fresh over
+# HTTP, this caused mpv to wait to pre-buffer far more than the clip actually
+# needs before starting playback, producing a consistent multi-second delay
+# between the response being ready and audio actually starting. Confirmed via
+# live testing: disabling the cache entirely removes the delay, with no
+# other regression observed. Grep-guarded so it's safe to run on every
+# configure.sh execution (fresh clone or an existing checkout that's already
+# been patched by a prior run).
+LVA_MPV_FILE="$LVA_DIR/linux_voice_assistant/player/libmpv.py"
+if [ -f "$LVA_MPV_FILE" ] && grep -q 'cache="yes"' "$LVA_MPV_FILE"; then
+    info "Patching LVA's mpv cache settings (fixes multi-second TTS playback delay)..."
+    sed -i \
+        -e 's/cache="yes",/cache="no",/' \
+        -e '/demuxer_max_bytes="32MiB",/d' \
+        -e '/cache_secs="20",/d' \
+        "$LVA_MPV_FILE"
+    success "libmpv cache patch applied."
 fi
 
 info "Running LVA setup (downloads wake word models — may take a few minutes)..."
@@ -1197,6 +1307,7 @@ After=network-online.target smart-display-audio-init.service
 
 [Service]
 Type=simple
+Environment=PYTHONUNBUFFERED=1
 User=$CURRENT_USER
 EnvironmentFile=/etc/smart-display/mqtt.env
 ExecStart=/usr/bin/python3 $MQTT_SCRIPT
